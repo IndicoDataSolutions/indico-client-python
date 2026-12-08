@@ -150,6 +150,7 @@ class Submission(BaseType):
         auto_review (SubmissionReview): Latest auto review for submission
         errors (str): Any errors raised while processing the submission
         retries (List[SubmissionRetries]): If requested, information about previous retries of this submission.
+        retry_result (SubmissionRetries): Audit record for this retry request when requested.
         reviews (List[SubmissionReview]): Completed reviews of this submission, without changes
         review_in_progress (bool): True if the submission is being actively reviewed
     """
@@ -173,5 +174,6 @@ class Submission(BaseType):
     auto_review: SubmissionReview
     errors: str
     retries: List[SubmissionRetries]
+    retry_result: SubmissionRetries
     reviews: List[SubmissionReview]
     review_in_progress: bool
