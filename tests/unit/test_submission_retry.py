@@ -59,3 +59,28 @@ def test_retry_submission_does_not_infer_missing_or_malformed_audit(audit):
 def test_retry_submission_accepts_empty_result():
     request = RetrySubmission([2], with_retry_result=True)
     assert request.process_response({"data": {"retrySubmissions": []}}) == []
+
+
+@pytest.mark.parametrize(
+    "returned_ids",
+    [[4, 3], [2, 2], [3, 2], [2], [2, 3, 4]],
+    ids=["unrequested", "duplicate", "reordered", "partial", "extra"],
+)
+def test_retry_submission_rejects_mismatched_batch(returned_ids):
+    request = RetrySubmission([2, 3], with_retry_result=True)
+    rows = [
+        {"id": sid, "retryResult": {**AUDIT, "id": sid + 20, "submissionId": sid}}
+        for sid in returned_ids
+    ]
+    with pytest.raises(IndicoRequestError, match="requested submission IDs"):
+        request.process_response({"data": {"retrySubmissions": rows}})
+
+
+def test_retry_submission_accepts_matching_batch_in_request_order():
+    request = RetrySubmission([3, 2], with_retry_result=True)
+    rows = [
+        {"id": sid, "retryResult": {**AUDIT, "id": sid + 20, "submissionId": sid}}
+        for sid in [3, 2]
+    ]
+    results = request.process_response({"data": {"retrySubmissions": rows}})
+    assert [result.retry_result.id for result in results] == [23, 22]

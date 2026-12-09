@@ -621,9 +621,7 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
 }
     """
 
-    def __init__(
-        self, submission_ids: "List[int]", *, with_retry_result: bool = False
-    ):
+    def __init__(self, submission_ids: "List[int]", *, with_retry_result: bool = False):
         if submission_ids is None or len(submission_ids) < 1:
             raise IndicoInputError("You must specify submission ids")
 
@@ -642,7 +640,7 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
     retries{""",
                 1,
             )
-        super().__init__(query, variables={"submissionIds": submission_ids})
+        super().__init__(query, variables={"submissionIds": list(submission_ids)})
 
     def process_response(self, response: "Payload") -> "List[Submission]":
         payload = super().parse_payload(response)
@@ -673,6 +671,12 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
                     f"Missing or invalid retry result for submission {row['id']}",
                     "INVALID_RESPONSE",
                 )
+        requested_ids = (self.variables or {}).get("submissionIds")
+        if rows and [row["id"] for row in rows] != requested_ids:
+            raise IndicoRequestError(
+                "Retry response does not match the requested submission IDs in order",
+                "INVALID_RESPONSE",
+            )
         return [Submission(**row) for row in rows]
 
 
