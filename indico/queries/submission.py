@@ -4,7 +4,7 @@ from operator import eq, ne
 from typing import TYPE_CHECKING
 
 from indico.client.request import Delay, GraphQLRequest, PagedRequest, RequestChain
-from indico.errors import IndicoInputError, IndicoTimeoutError
+from indico.errors import IndicoInputError, IndicoRequestError, IndicoTimeoutError
 from indico.filters import SubmissionFilter
 from indico.queries import JobStatus
 from indico.types import (
@@ -592,12 +592,12 @@ class GetReviews(GraphQLRequest["List[SubmissionReviewFull]"]):
 class RetrySubmission(GraphQLRequest["List[Submission]"]):
     """
     Given a list of submission ids, retry those failed submissions.
-    Submissions must be in a failed state and cannot be requested before
-    the cool-off period (typically 180ms).
+    The platform applies the retry eligibility and cooldown rules.
 
     Args:
-        submission_ids (List[int]): the given submission ids to retry.
-    Options:
+        submission_ids (List[int]): Submission IDs to retry.
+        with_retry_result (bool): Request the audit record for this retry. Requires
+            platform support and raises IndicoRequestError if the record is invalid.
 
     Raises:
         IndicoInputError
@@ -621,16 +621,63 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
 }
     """
 
-    def __init__(self, submission_ids: "List[int]"):
+    def __init__(self, submission_ids: "List[int]", *, with_retry_result: bool = False):
         if submission_ids is None or len(submission_ids) < 1:
             raise IndicoInputError("You must specify submission ids")
 
-        super().__init__(self.query, variables={"submissionIds": submission_ids})
+        self.with_retry_result = with_retry_result
+        query = self.query
+        if with_retry_result:
+            query = query.replace(
+                "    retries{",
+                """    retryResult{
+      id
+      previousErrors
+      previousStatus
+      retryErrors
+      submissionId
+    }
+    retries{""",
+                1,
+            )
+        super().__init__(query, variables={"submissionIds": list(submission_ids)})
 
     def process_response(self, response: "Payload") -> "List[Submission]":
-        return [
-            Submission(**s) for s in super().parse_payload(response)["retrySubmissions"]
-        ]
+        payload = super().parse_payload(response)
+        if not self.with_retry_result:
+            return [Submission(**row) for row in payload["retrySubmissions"]]
+        rows = payload.get("retrySubmissions") if isinstance(payload, dict) else None
+        if not isinstance(rows, list):
+            raise IndicoRequestError("Invalid retry response", "INVALID_RESPONSE")
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("id")) is not int:
+                raise IndicoRequestError(
+                    "Invalid submission in retry response", "INVALID_RESPONSE"
+                )
+            audit = row.get("retryResult")
+            if (
+                not isinstance(audit, dict)
+                or type(audit.get("id")) is not int
+                or type(audit.get("submissionId")) is not int
+                or audit["submissionId"] != row["id"]
+                or not isinstance(audit.get("previousStatus"), str)
+                or not {"previousErrors", "retryErrors"} <= audit.keys()
+                or any(
+                    audit[key] is not None and not isinstance(audit[key], str)
+                    for key in ("previousErrors", "retryErrors")
+                )
+            ):
+                raise IndicoRequestError(
+                    f"Missing or invalid retry result for submission {row['id']}",
+                    "INVALID_RESPONSE",
+                )
+        requested_ids = (self.variables or {}).get("submissionIds")
+        if rows and [row["id"] for row in rows] != requested_ids:
+            raise IndicoRequestError(
+                "Retry response does not match the requested submission IDs in order",
+                "INVALID_RESPONSE",
+            )
+        return [Submission(**row) for row in rows]
 
 
 class CancelSubmissions(GraphQLRequest["SubmissionCancellationResult"]):
