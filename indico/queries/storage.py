@@ -65,9 +65,15 @@ class RetrieveStorageObject(HTTPRequest["Any"]):
         raw_response (bool): return the body as bytes without content-type based decoding. Defaults to False
         allow_redirects (bool): follow redirects; proxied downloads pass False so the session cookie never leaves the host. Defaults to True
         timeout (float or None): client timeout in seconds, None disables it; left to the client default when omitted
+        raw_stream (bool): return a generator (sync) or async generator (async)
+            of byte chunks instead of buffering or decoding the body. Defaults to False.
+            Takes precedence over raw_response.
 
     Returns:
-        contents (dict): Contents of the storage object, most often JSON
+        Contents of the storage object, most often JSON. With raw_stream=True,
+        the download starts on iteration, and request errors are raised during
+        iteration. If stopping early, close the generator with close() or
+        await aclose() before leaving the client context.
     """
 
     def __init__(
@@ -76,6 +82,8 @@ class RetrieveStorageObject(HTTPRequest["Any"]):
         raw_response: bool = False,
         allow_redirects: bool = True,
         timeout: "Any" = UNSET,
+        *,
+        raw_stream: bool = False,
     ):
         if isinstance(storage_object, dict):
             try:
@@ -98,6 +106,7 @@ class RetrieveStorageObject(HTTPRequest["Any"]):
             method=HTTPMethod.GET,
             path=url,
             raw_response=raw_response,
+            raw_stream=raw_stream,
             allow_redirects=allow_redirects,
             **extra,
         )

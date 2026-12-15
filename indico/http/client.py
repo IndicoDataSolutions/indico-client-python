@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from contextlib import contextmanager
+from contextlib import AsyncExitStack, contextmanager
 from copy import deepcopy
 from http.cookiejar import DefaultCookiePolicy
 from pathlib import Path
@@ -23,7 +23,17 @@ from .retry import aioretry
 if TYPE_CHECKING:  # pragma: no cover
     from http.cookiejar import Cookie
     from io import IOBase
-    from typing import Any, Dict, Iterator, List, Mapping, Optional, Union
+    from typing import (
+        Any,
+        AsyncGenerator,
+        Dict,
+        Generator,
+        Iterator,
+        List,
+        Mapping,
+        Optional,
+        Union,
+    )
     from urllib.request import Request
 
     from indico.client.request import HTTPRequest, ResponseType
@@ -31,6 +41,7 @@ if TYPE_CHECKING:  # pragma: no cover
 
 
 logger = logging.getLogger(__file__)
+STREAM_CHUNK_SIZE = 64 * 1024
 
 
 def redirect_error(status: int, headers: "Mapping[str, str]") -> IndicoRequestError:
@@ -120,6 +131,8 @@ class HTTPClient:
         return cast("AnyDict", r)
 
     def execute_request(self, request: "HTTPRequest[ResponseType]") -> "ResponseType":
+        if request.raw_stream:
+            return request.process_response(self._stream_response(request))
         return request.process_response(
             self._make_request(
                 method=request.method.value.lower(),
@@ -128,6 +141,17 @@ class HTTPClient:
                 **request.kwargs,
             )
         )
+
+    def _stream_response(
+        self, request: "HTTPRequest[ResponseType]"
+    ) -> "Generator[bytes, None, None]":
+        with self._make_request(
+            method=request.method.value.lower(),
+            path=request.path,
+            raw_stream=True,
+            **request.kwargs,
+        ) as response:
+            yield from response.iter_content(chunk_size=STREAM_CHUNK_SIZE)
 
     @contextmanager
     def _handle_files(self, req_kwargs: "AnyDict") -> "Iterator[AnyDict]":
@@ -184,6 +208,7 @@ class HTTPClient:
         headers: "Optional[Dict[str, str]]" = None,
         _refreshed: bool = False,
         raw_response: bool = False,
+        raw_stream: bool = False,
         **request_kwargs: "Any",
     ) -> "Any":
         logger.debug(
@@ -207,6 +232,7 @@ class HTTPClient:
 
         # If auth expired refresh
         if response.status_code == 401 and not _refreshed:
+            response.close()
             self.get_short_lived_access_token()
             return self._make_request(
                 method,
@@ -214,35 +240,42 @@ class HTTPClient:
                 headers,
                 _refreshed=True,
                 raw_response=raw_response,
+                raw_stream=raw_stream,
                 **request_kwargs,
             )
-        elif response.status_code == 401 and _refreshed:
-            raise IndicoAuthenticationFailed()
 
-        if response.status_code == 503 and "Retry-After" in response.headers:
-            raise IndicoHibernationError(after=response.headers.get("Retry-After"))
+        redirect_refused = 300 <= response.status_code < 400 and not allow_redirects
+        if raw_stream and response.status_code < 400 and not redirect_refused:
+            return response
 
-        if response.status_code >= 500:
-            raise IndicoRequestError(
-                code=response.status_code,
-                error=response.reason,
-                extras=repr(response.content),
+        with response:
+            if response.status_code == 401:
+                raise IndicoAuthenticationFailed()
+
+            if response.status_code == 503 and "Retry-After" in response.headers:
+                raise IndicoHibernationError(after=response.headers.get("Retry-After"))
+
+            if response.status_code >= 500:
+                raise IndicoRequestError(
+                    code=response.status_code,
+                    error=response.reason,
+                    extras=repr(response.content),
+                )
+
+            if redirect_refused:
+                raise redirect_error(response.status_code, response.headers)
+
+            content: "Any" = deserialize(
+                response,
+                force_json=json and response.status_code < 400,
+                force_decompress=decompress,
+                raw_response=raw_response and response.status_code < 400,
             )
 
-        if 300 <= response.status_code < 400 and not allow_redirects:
-            raise redirect_error(response.status_code, response.headers)
+            if response.status_code >= 400:
+                raise client_error(content, response.status_code)
 
-        content: "Any" = deserialize(
-            response,
-            force_json=json and response.status_code < 400,
-            force_decompress=decompress,
-            raw_response=raw_response and response.status_code < 400,
-        )
-
-        if response.status_code >= 400:
-            raise client_error(content, response.status_code)
-
-        return content
+            return content
 
 
 class AIOHTTPClient:
@@ -288,6 +321,8 @@ class AIOHTTPClient:
     async def execute_request(
         self, request: "HTTPRequest[ResponseType]"
     ) -> "ResponseType":
+        if request.raw_stream:
+            return request.process_response(self._stream_response(request))
         return request.process_response(
             await self._make_request(
                 method=request.method.value.lower(),
@@ -296,6 +331,19 @@ class AIOHTTPClient:
                 **request.kwargs,
             )
         )
+
+    async def _stream_response(
+        self, request: "HTTPRequest[ResponseType]"
+    ) -> "AsyncGenerator[bytes, None]":
+        async with AsyncExitStack() as stream_context:
+            response = await self._make_request(
+                method=request.method.value.lower(),
+                path=request.path,
+                stream_context=stream_context,
+                **request.kwargs,
+            )
+            async for chunk in response.content.iter_chunked(STREAM_CHUNK_SIZE):
+                yield chunk
 
     @contextmanager
     def _handle_files(
@@ -353,6 +401,7 @@ class AIOHTTPClient:
         headers: "Optional[Dict[str, str]]" = None,
         _refreshed: bool = False,
         raw_response: bool = False,
+        stream_context: "Optional[AsyncExitStack]" = None,
         **request_kwargs: "Any",
     ) -> "Any":
         logger.debug(
@@ -380,24 +429,28 @@ class AIOHTTPClient:
                 )
                 return [resp for resp_set in resps for resp in resp_set]
 
-            async with getattr(self.request_session, method)(
-                f"{self.base_url}{path}",
-                headers=headers,
-                verify_ssl=self.config.verify_ssl,
-                **request_kwargs,
-            ) as response:
-                # If auth expired refresh
-                if response.status == 401 and not _refreshed:
-                    await self.get_short_lived_access_token()
-                    return await self._make_request(
-                        method,
-                        path,
-                        headers,
-                        _refreshed=True,
-                        raw_response=raw_response,
+            async with AsyncExitStack() as response_context:
+                response = await response_context.enter_async_context(
+                    getattr(self.request_session, method)(
+                        f"{self.base_url}{path}",
+                        headers=headers,
+                        verify_ssl=self.config.verify_ssl,
                         **request_kwargs,
                     )
-                elif response.status == 401 and _refreshed:
+                )
+                if response.status == 401:
+                    if not _refreshed:
+                        await response_context.aclose()
+                        await self.get_short_lived_access_token()
+                        return await self._make_request(
+                            method,
+                            path,
+                            headers,
+                            _refreshed=True,
+                            raw_response=raw_response,
+                            stream_context=stream_context,
+                            **request_kwargs,
+                        )
                     raise IndicoAuthenticationFailed()
 
                 if response.status == 503 and "Retry-After" in response.headers:
@@ -414,6 +467,10 @@ class AIOHTTPClient:
 
                 if 300 <= response.status < 400 and not allow_redirects:
                     raise redirect_error(response.status, response.headers)
+
+                if stream_context is not None and response.status < 400:
+                    stream_context.push_async_exit(response_context.pop_all())
+                    return response
 
                 content: "Any" = await aio_deserialize(
                     response,
