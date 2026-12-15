@@ -29,6 +29,8 @@ class HTTPRequest(Generic[ResponseType]):
     Args:
         raw_response (bool): return the body as bytes, skipping content-type decoding,
             `.json` forcing and gzip decompression. Defaults to False
+        raw_stream (bool): stream the body as byte chunks without deserialization.
+            Defaults to False
     """
 
     def __init__(
@@ -37,11 +39,13 @@ class HTTPRequest(Generic[ResponseType]):
         path: str,
         *,
         raw_response: bool = False,
+        raw_stream: bool = False,
         **kwargs: "Any",
     ):
         self.method: HTTPMethod = method
         self.path: str = path
         self.raw_response: bool = raw_response
+        self.raw_stream: bool = raw_stream
         self._kwargs: "AnyDict" = kwargs
 
     @property
