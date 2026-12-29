@@ -39,6 +39,26 @@ def test_retry_submission_returns_exact_audit_when_requested():
     assert result.retry_result.retry_errors is None
 
 
+def test_retry_submission_returns_audit_for_rejected_retry():
+    request = RetrySubmission([2], with_retry_result=True)
+    rejection = "Submission retried within 60s retry cooldown period"
+    audit = {
+        **AUDIT,
+        "id": 22,
+        "previousStatus": "PROCESSING",
+        "previousErrors": None,
+        "retryErrors": rejection,
+    }
+    result = request.process_response(
+        retry_response(retries=[AUDIT], retryResult=audit)
+    )[0]
+
+    assert isinstance(result.retry_result, SubmissionRetries)
+    assert result.retry_result.id == 22
+    assert result.retry_result.previous_errors is None
+    assert result.retry_result.retry_errors == rejection
+
+
 @pytest.mark.parametrize(
     "audit",
     [
