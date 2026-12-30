@@ -597,10 +597,14 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
     Args:
         submission_ids (List[int]): Submission IDs to retry.
         with_retry_result (bool): Request the audit record for this retry. Requires
-            platform support and raises IndicoRequestError if the record is invalid.
+            platform support.
 
     Raises:
-        IndicoInputError
+        IndicoInputError: No submission IDs were provided.
+        IndicoRequestError: The requested retry result is missing or invalid.
+            The retry may already have been accepted. Check the submission status
+            and retry history before resubmitting. When requests overlap, the
+            latest entry may belong to another request.
 
     """
 
@@ -642,18 +646,24 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
             )
         super().__init__(query, variables={"submissionIds": list(submission_ids)})
 
+    @staticmethod
+    def _invalid_response(reason: str) -> IndicoRequestError:
+        return IndicoRequestError(
+            f"{reason}. The retry may already have been accepted. "
+            "Check the submission status and retry history before resubmitting.",
+            "INVALID_RESPONSE",
+        )
+
     def process_response(self, response: "Payload") -> "List[Submission]":
         payload = super().parse_payload(response)
         if not self.with_retry_result:
             return [Submission(**row) for row in payload["retrySubmissions"]]
         rows = payload.get("retrySubmissions") if isinstance(payload, dict) else None
         if not isinstance(rows, list):
-            raise IndicoRequestError("Invalid retry response", "INVALID_RESPONSE")
+            raise self._invalid_response("Invalid retry response")
         for row in rows:
             if not isinstance(row, dict) or type(row.get("id")) is not int:
-                raise IndicoRequestError(
-                    "Invalid submission in retry response", "INVALID_RESPONSE"
-                )
+                raise self._invalid_response("Invalid submission in retry response")
             audit = row.get("retryResult")
             if (
                 not isinstance(audit, dict)
@@ -667,15 +677,13 @@ class RetrySubmission(GraphQLRequest["List[Submission]"]):
                     for key in ("previousErrors", "retryErrors")
                 )
             ):
-                raise IndicoRequestError(
-                    f"Missing or invalid retry result for submission {row['id']}",
-                    "INVALID_RESPONSE",
+                raise self._invalid_response(
+                    f"Missing or invalid retry result for submission {row['id']}"
                 )
         requested_ids = (self.variables or {}).get("submissionIds")
         if rows and [row["id"] for row in rows] != requested_ids:
-            raise IndicoRequestError(
-                "Retry response does not match the requested submission IDs in order",
-                "INVALID_RESPONSE",
+            raise self._invalid_response(
+                "Retry response does not match the requested submission IDs in order"
             )
         return [Submission(**row) for row in rows]
 

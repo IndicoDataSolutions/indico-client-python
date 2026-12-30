@@ -59,6 +59,31 @@ def test_retry_submission_returns_audit_for_rejected_retry():
     assert result.retry_result.retry_errors == rejection
 
 
+@pytest.mark.parametrize("history_ids", [(909, 910), (910, 909)])
+@pytest.mark.parametrize("result_id", [909, 910])
+def test_overlapping_retries_return_the_audit_for_each_request(history_ids, result_id):
+    audits = {
+        909: {**AUDIT, "id": 909},
+        910: {
+            **AUDIT,
+            "id": 910,
+            "previousStatus": "PROCESSING",
+            "previousErrors": None,
+            "retryErrors": "Retry cooldown",
+        },
+    }
+    request = RetrySubmission([2], with_retry_result=True)
+    (result,) = request.process_response(
+        retry_response(
+            retries=[audits[i] for i in history_ids], retryResult=audits[result_id]
+        )
+    )
+    assert [audit.id for audit in result.retries] == list(history_ids)
+    assert isinstance(result.retry_result, SubmissionRetries)
+    assert result.retry_result.id == result_id
+    assert result.retry_result.retry_errors == audits[result_id]["retryErrors"]
+
+
 @pytest.mark.parametrize(
     "audit",
     [
@@ -72,8 +97,12 @@ def test_retry_submission_returns_audit_for_rejected_retry():
 )
 def test_retry_submission_does_not_infer_missing_or_malformed_audit(audit):
     request = RetrySubmission([2], with_retry_result=True)
-    with pytest.raises(IndicoRequestError, match="Missing or invalid retry result"):
+    with pytest.raises(
+        IndicoRequestError, match="Missing or invalid retry result for submission 2"
+    ) as exc:
         request.process_response(retry_response(retries=[AUDIT], **audit))
+    assert "may already have been accepted" in str(exc.value)
+    assert "retry history before resubmitting" in str(exc.value)
 
 
 def test_retry_submission_accepts_empty_result():
@@ -92,8 +121,9 @@ def test_retry_submission_rejects_mismatched_batch(returned_ids):
         {"id": sid, "retryResult": {**AUDIT, "id": sid + 20, "submissionId": sid}}
         for sid in returned_ids
     ]
-    with pytest.raises(IndicoRequestError, match="requested submission IDs"):
+    with pytest.raises(IndicoRequestError, match="requested submission IDs") as exc:
         request.process_response({"data": {"retrySubmissions": rows}})
+    assert "may already have been accepted" in str(exc.value)
 
 
 def test_retry_submission_accepts_matching_batch_in_request_order():
